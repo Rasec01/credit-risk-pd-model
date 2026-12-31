@@ -7,7 +7,7 @@ PSI < 0.10 stable, 0.10-0.25 some shift, > 0.25 significant shift.
 """
 import numpy as np
 import pandas as pd
-from scipy.stats import chi2
+from scipy.stats import beta, chi2, fisher_exact
 from sklearn.metrics import brier_score_loss, roc_auc_score, roc_curve
 
 
@@ -24,14 +24,18 @@ def calibration_table(y, pd_hat, groups: int = 10) -> pd.DataFrame:
     return df.groupby("group").agg(firms=("y", "size"), predicted=("pd", "mean"), observed=("y", "mean"))
 
 
-def hosmer_lemeshow(y, pd_hat, groups: int = 10) -> dict:
-    """Large statistic / small p-value = predicted PDs do not match observed default rates."""
+def hosmer_lemeshow(y, pd_hat, groups: int = 10, fitted_on_same_data: bool = False) -> dict:
+    """
+    Large statistic / small p-value = predicted PDs do not match observed default rates.
+    On a hold-out sample nothing was estimated from these firms, so the statistic has
+    `groups` degrees of freedom; on the sample the model was fitted on it has groups - 2.
+    """
     t = calibration_table(y, pd_hat, groups)
     expected = t["predicted"] * t["firms"]
     observed = t["observed"] * t["firms"]
     var = t["firms"] * t["predicted"] * (1 - t["predicted"])
     stat = float(((observed - expected) ** 2 / var.clip(lower=1e-9)).sum())
-    return {"hl_statistic": stat, "hl_p_value": float(1 - chi2.cdf(stat, groups - 2))}
+    return {"hl_statistic": stat, "hl_p_value": float(chi2.sf(stat, groups - 2 if fitted_on_same_data else groups))}
 
 
 def psi(expected_scores, actual_scores, bins: int = 10) -> float:
@@ -47,13 +51,30 @@ def psi(expected_scores, actual_scores, bins: int = 10) -> float:
 def rating_grades(dev_scores, scores, y, n_grades: int = 7) -> pd.DataFrame:
     """
     Grades 1 (safest) to n from score bands set on the development sample.
-    Default rates should rise steadily from grade 1 to grade n.
+    Default rates should rise steadily from grade 1 to grade n. `upper_95` is the
+    highest default rate still consistent with the count (one-sided 95% Clopper-Pearson
+    limit): a grade with no defaults is not a grade with no risk.
     """
     cuts = np.quantile(dev_scores, np.linspace(0, 1, n_grades + 1))[1:-1]
     grade = n_grades - np.searchsorted(cuts, scores, side="right")
     t = pd.DataFrame({"grade": grade, "y": y}).groupby("grade")["y"].agg(firms="size", defaults="sum")
     t["default_rate"] = t["defaults"] / t["firms"]
+    k, n = t["defaults"].to_numpy(), t["firms"].to_numpy()
+    t["upper_95"] = np.where(k == n, 1.0, beta.ppf(0.95, k + 1, np.maximum(n - k, 1)))
     return t
+
+
+def _reversals(grades: pd.DataFrame) -> str:
+    """Say which neighbouring grades are in the wrong order, and whether that could be chance."""
+    pairs, clear = [], False
+    for (a, x), (b, y) in zip(list(grades.iterrows())[:-1], list(grades.iterrows())[1:]):
+        if y["default_rate"] < x["default_rate"]:
+            table = [[int(g["defaults"]), int(g["firms"] - g["defaults"])] for g in (x, y)]
+            clear |= fisher_exact(table)[1] < 0.05
+            pairs.append(f"grade {a} (defaults: {table[0][0]}) and grade {b} (defaults: {table[1][0]})")
+    text = "Default rates are out of order between " + "; ".join(pairs) + ". "
+    return text + ("The difference is larger than chance would explain, so those grades should be merged." if clear
+                   else "With so few defaults the difference is within chance.")
 
 
 def findings(stats: dict, grades: pd.DataFrame) -> list[str]:
@@ -73,5 +94,5 @@ def findings(stats: dict, grades: pd.DataFrame) -> list[str]:
     if np.all(np.diff(rates) >= 0):
         out.append("Default rates rise monotonically from the safest to the riskiest grade.")
     else:
-        out.append("Default rates are not monotonic across grades; some grade boundaries should be merged.")
+        out.append(_reversals(grades))
     return out

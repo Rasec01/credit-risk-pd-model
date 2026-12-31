@@ -59,7 +59,30 @@ def _table(df: pd.DataFrame, floatfmt: str = "{:.4f}") -> str:
     return head + "\n".join(rows) + "\n"
 
 
-def write_report(path: Path, s: dict, coefs, grades, cal, findings, has_shap: bool):
+def _comparison(s: dict, boot: dict, splits) -> str:
+    """One finding on challenger vs scorecard, judged on all the evidence rather than one split."""
+    lo, hi = boot["difference"]
+    text = (f"Challenger vs scorecard: Gini {s['chal']['gini']:.2f} vs {s['card']['gini']:.2f} on this test sample "
+            f"(95% range of the difference {lo:+.2f} to {hi:+.2f}).")
+    if splits is not None:
+        gap = splits["challenger"] - splits["scorecard"]
+        text += (f" Over {len(splits)} random splits the average gap is {gap.mean():+.3f} and the challenger is ahead "
+                 f"in {int((gap > 0).sum())}.")
+    return text
+
+
+def _stability(boot: dict, splits) -> str:
+    rng = pd.DataFrame({m: [f"{boot[m][0]:.3f} to {boot[m][1]:.3f}"] for m in ("scorecard", "challenger", "difference")},
+                       index=pd.Index(["95% range, test firms resampled"], name="Gini"))
+    text = "## How much depends on the split\n\n" + _table(rng)
+    if splits is not None:
+        t = splits.agg(["mean", "std", "min", "max"])
+        t.index.name = f"{len(splits)} random splits"
+        text += "\n" + _table(t, "{:.3f}")
+    return text
+
+
+def write_report(path: Path, s: dict, coefs, grades, cal, findings, has_shap: bool, boot: dict, splits=None):
     metrics = pd.DataFrame({
         "Scorecard": [s["card"]["auc"], s["card"]["gini"], s["card"]["ks"], s["card"]["brier"]],
         "Challenger": [s["chal"]["auc"], s["chal"]["gini"], s["chal"]["ks"], s["chal"]["brier"]],
@@ -72,16 +95,18 @@ All figures below are on the test sample unless stated.
 ## Findings
 
 {chr(10).join('- ' + f for f in findings)}
-- Challenger vs scorecard: Gini {s['chal']['gini']:.2f} vs {s['card']['gini']:.2f}. {"The challenger ranks firms better; weigh that against the scorecard's transparency." if s['chal']['gini'] > s['card']['gini'] + 0.02 else "The challenger does not clearly beat the scorecard, so the transparent model is preferred."}
+- {_comparison(s, boot, splits)}
 
 ## Discrimination
 
 {_table(metrics)}
 ![ROC](roc.png)
 
+{_stability(boot, splits)}
 ## Scorecard variables
 
 Selected by information value (IV), dropping ratios correlated above 0.7 with a stronger one.
+In every ratio the default rate moves in one direction only from range to range.
 Coefficients should be negative: a higher weight of evidence means a safer firm.
 
 {_table(coefs.set_index('feature'))}
@@ -103,6 +128,8 @@ Population stability index of the score, development vs test: **{s['psi']:.3f}**
 ## Rating grades
 
 {_table(grades, "{:.4f}")}
+`upper_95` is the highest default rate still consistent with the count at 95% confidence.
+
 ![Grades](grades.png)
 
 {"## Challenger explanation" + chr(10) + chr(10) + "![SHAP](shap_challenger.png)" + chr(10) if has_shap else ""}
